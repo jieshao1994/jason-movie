@@ -1,0 +1,94 @@
+name: Build iOS (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Show versions
+        run: |
+          flutter --version
+          xcodebuild -version
+
+      # This repo only contains the core source (lib/ + pubspec.yaml).
+      # Generate the iOS project scaffold, then restore our files in case
+      # `flutter create` touched them.
+      - name: Generate iOS project scaffold
+        run: |
+          cp lib/main.dart /tmp/main.dart.bak
+          cp pubspec.yaml /tmp/pubspec.yaml.bak
+          flutter create --org com.example --project-name jason_movie --platforms=ios .
+          cp /tmp/main.dart.bak lib/main.dart
+          cp /tmp/pubspec.yaml.bak pubspec.yaml
+          # The generated counter-template test references MyApp, which does
+          # not exist in this app; remove it so analyze does not fail.
+          rm -rf test
+          # media_kit native libs need a reasonably recent deployment target.
+          if [ -f ios/Podfile ]; then
+            sed -i '' "s/^# platform :ios.*/platform :ios, '13.0'/" ios/Podfile
+            sed -i '' "s/^platform :ios.*/platform :ios, '13.0'/" ios/Podfile
+            head -5 ios/Podfile
+          fi
+          sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*/IPHONEOS_DEPLOYMENT_TARGET = 13.0/g' ios/Runner.xcodeproj/project.pbxproj
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Jason Movie" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" ios/Runner/Info.plist 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" ios/Runner/Info.plist 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsArbitraryLoads true" ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" ios/Runner/Info.plist 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" ios/Runner/Info.plist 2>/dev/null || true
+          plutil -p ios/Runner/Info.plist | head -30
+          # Replace the default Flutter app icon with assets/icon.png,
+          # generating every size the generated AppIcon set declares.
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          iconset = pathlib.Path('ios/Runner/Assets.xcassets/AppIcon.appiconset')
+          data = json.loads((iconset / 'Contents.json').read_text())
+          for img in data.get('images', []):
+              filename, size = img.get('filename'), img.get('size')
+              if not filename or not size:
+                  continue
+              points = float(size.split('x')[0])
+              factor = float(img.get('scale', '1x').rstrip('x'))
+              pixels = str(int(round(points * factor)))
+              subprocess.run(
+                  ['sips', '-z', pixels, pixels, 'assets/icon.png',
+                   '--out', str(iconset / filename)],
+                  check=True, capture_output=True)
+          print('Jason Movie app icons generated')
+          PY
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib
+
+      - name: Build iOS release (no codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf Payload JasonMovie-unsigned.ipa
+          mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -r JasonMovie-unsigned.ipa Payload
+          ls -lh JasonMovie-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JasonMovie-unsigned-ipa
+          path: JasonMovie-unsigned.ipa
+          if-no-files-found: error
